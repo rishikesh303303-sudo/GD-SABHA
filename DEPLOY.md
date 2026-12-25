@@ -22,9 +22,9 @@ Open https://YOUR-SERVICE.onrender.com/healthz and check for {"ok":true}. The ba
 
 ## 2. Vercel frontend
 
-Import the GitHub repository with root directory ./ and Node.js 24.x. Leave build settings at their defaults. [vercel.ts](vercel.ts) sets the Vite build, output directory frontend/dist, and external API rewrite.
+Import the GitHub repository with root directory ./ and Node.js 24.x. Leave build settings at their defaults. [vercel.json](vercel.json) sets the Vite build, output directory frontend/dist, and external API rewrite.
 
-Set **VITE_API_URL** in Vercel to the public Render origin, e.g. https://gd-sabha-api.onrender.com. Use the actual assigned hostname without /api. Redeploy after changing this value. Do not put provider keys or TURN passwords in Vercel.
+Set **VITE_API_URL** in Vercel to the public Render origin, e.g. https://gd-sabha.onrender.com. Use the actual assigned hostname without /api. If you move the backend, also change rewrites[0].destination in vercel.json to the same origin followed by /api/:path* and redeploy. VITE_API_URL controls the live room connection. Do not put provider keys or TURN passwords in Vercel.
 
 Copy the stable production URL from Vercel to APP_URL on Render. If you later switch to a custom frontend domain, update APP_URL again.
 
