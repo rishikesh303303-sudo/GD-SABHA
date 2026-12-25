@@ -1,19 +1,28 @@
+const appUrl = process.env.APP_URL?.trim();
+if (process.env.RENDER && !appUrl)
+  throw Error("Set APP_URL to the public HTTPS frontend origin.");
+if (appUrl) {
+  const url = new URL(appUrl);
+  if (url.origin !== appUrl.replace(/\/$/, "") ||
+      !(process.env.RENDER ? ["https:"] : ["http:", "https:"]).includes(url.protocol))
+    throw Error("APP_URL must be an origin without a path.");
+  process.env.APP_URL = url.origin;
+}
+function allowedOrigin(req) {
+  const { origin, host } = req.headers;
+  if (!origin) return req.headers["sec-fetch-site"] !== "cross-site";
+  if (origin === process.env.APP_URL) return true;
+  return !process.env.RENDER && (origin === "https://" + host || origin === "http://" + host);
+}
 const express = require("express"),
   app = express(),
   http = require("http").createServer(app),
   io = require("socket.io")(http, {
     maxHttpBufferSize: 100000,
-    allowRequest: (req, cb) => {
-      const origin = req.headers.origin;
-      cb(
-        null,
-        !origin ||
-          origin === "https://" + req.headers.host ||
-          origin === "http://" + req.headers.host,
-      );
-    },
+    allowRequest: (req, cb) => cb(null, allowedOrigin(req)),
   }),
   crypto = require("crypto");
+if (process.env.RENDER) app.set("trust proxy", 1);
 const db = new (require("node:sqlite").DatabaseSync)(
   process.env.DB || "sabha.db",
 );
@@ -30,12 +39,14 @@ CREATE TABLE IF NOT EXISTS solo_sessions(id TEXT PRIMARY KEY,uid INTEGER NOT NUL
 const run = (q, ...a) => db.prepare(q).run(...a),
   get = (q, ...a) => db.prepare(q).get(...a),
   all = (q, ...a) => db.prepare(q).all(...a);
-const user = (req) =>
+const sessionId = (req) => req.headers.cookie?.match(/(?:^|; *)sid=(\w+)/)?.[1] || "";
+const sessionUser = (sid) =>
   get(
     "SELECT id,name,email FROM users JOIN sessions ON uid=id WHERE token=? AND expires>?",
-    req.headers.cookie?.match(/(?:^|; )sid=(\w+)/)?.[1] || "",
+    sid,
     Date.now(),
   );
+const user = (req) => sessionUser(sessionId(req));
 const session = (res, id) => {
   let token = crypto.randomBytes(32).toString("hex");
   run("INSERT INTO sessions VALUES(?,?,?)", token, id, Date.now() + 2592000000);
@@ -62,9 +73,13 @@ app.use(
   express.static(require("node:path").resolve(__dirname, "../frontend/dist")),
   express.json({ limit: "2mb" }),
 );
+app.get("/healthz", (req, res) => {
+  get("SELECT 1");
+  res.json({ ok: true });
+});
 app.use("/api", (req, res, next) => {
   res.set("Cache-Control", "no-store");
-  if (req.headers["sec-fetch-site"] === "cross-site")
+  if (!allowedOrigin(req))
     return res.sendStatus(403);
   if (
     req.path !== "/transcribe" &&
@@ -784,9 +799,40 @@ app.get(
     });
   },
 );
+// Keep the HttpOnly cookie on the web origin. Only this short-lived
+// credential crosses to the separate WebSocket origin.
+const tickets = new Map();
+const ticketLimit = require("express-rate-limit").rateLimit({
+  windowMs: 60000,
+  limit: 30,
+  keyGenerator: (req) => String(req.u.id),
+  message: { error: "Too many room connections. Please wait a minute." },
+});
+app.post("/api/socket-ticket", ticketLimit, (req, res) => {
+  const sid = sessionId(req);
+  if (!sid) return res.status(401).json({ error: "Refresh to restore your session." });
+  const ticket = crypto.randomBytes(32).toString("hex");
+  tickets.set(ticket, { sid, until: Date.now() + 30000 });
+  setTimeout(() => tickets.delete(ticket), 30000).unref();
+  res.json({ ticket });
+});
+io.use((socket, next) => {
+  const ticket = socket.handshake.auth?.ticket;
+  let account;
+  if (ticket !== undefined) {
+    const entry = tickets.get(ticket);
+    tickets.delete(ticket);
+    if (entry && entry.until > Date.now())
+      account = sessionUser(entry.sid);
+  } else {
+    account = user(socket.request);
+  }
+  if (!account) return next(Error("Session expired. Refresh and rejoin."));
+  socket.data.account = account;
+  next();
+});
 io.on("connection", (s) => {
-  const u = user(s.request);
-  if (!u) return s.disconnect();
+  const u = s.data.account;
   s.uid = u.id;
   let room,
     turns = [],

@@ -1,0 +1,28 @@
+# Persistent SQLite requires a paid Render instance and disk.
+services:
+  - type: web
+    name: gd-sabha-api
+    runtime: node
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: sabha-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24.14.0"
+      - key: DB
+        value: /var/data/sabha.db
+      - key: APP_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GROQ_MODEL
+        value: whisper-large-v3-turbo

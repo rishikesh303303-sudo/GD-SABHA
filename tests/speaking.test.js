@@ -5,6 +5,7 @@ const test = require("node:test"),
   { io } = require("socket.io-client");
 
 test("room speaker lock serializes requests and authorizes only the active speaker", async (t) => {
+  const origin = "https://gd-test.vercel.app";
   const probe = net.createServer();
   await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port;
@@ -13,6 +14,8 @@ test("room speaker lock serializes requests and authorizes only the active speak
     env: {
       ...process.env,
       DB: ":memory:",
+      APP_URL: origin,
+      RENDER: "true",
       PORT: String(port),
       GEMINI_API_KEY: "",
       GROQ_API_KEY: "",
@@ -30,6 +33,7 @@ test("room speaker lock serializes requests and authorizes only the active speak
     const response = await fetch(`http://127.0.0.1:${port}/api/${path}`, {
       method: body ? "POST" : "GET",
       headers: {
+        Origin: origin,
         ...(cookie ? { cookie } : {}),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
@@ -51,10 +55,11 @@ test("room speaker lock serializes requests and authorizes only the active speak
     throw Error("Server did not start.");
   }
 
-  function connect(cookie, code) {
+  function connect(cookie, code, ticket, site = origin) {
     const socket = io(`http://127.0.0.1:${port}`, {
       transports: ["websocket"],
-      extraHeaders: { Cookie: cookie },
+      extraHeaders: { Origin: site, ...(cookie ? { Cookie: cookie } : {}) },
+      auth: ticket ? { ticket } : {},
       reconnection: false,
     });
     return new Promise((resolve, reject) => {
@@ -65,7 +70,11 @@ test("room speaker lock serializes requests and authorizes only the active speak
           room.error ? reject(Error(room.error)) : resolve(socket),
         );
       });
-      socket.once("connect_error", reject);
+      socket.once("connect_error", (err) => {
+        clearTimeout(timer);
+        socket.disconnect();
+        reject(err);
+      });
     });
   }
 
@@ -99,7 +108,19 @@ test("room speaker lock serializes requests and authorizes only the active speak
     minutes: 10,
   });
   const guestCookieValue = await guestCookie();
-  host = await connect(hostCookie, room.code);
+  const base = "http://127.0.0.1:" + port;
+  const health = await fetch(base + "/healthz");
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.has("set-cookie"), false);
+  const me = await fetch(base + "/api/me");
+  assert.match(me.headers.get("set-cookie"), /HttpOnly; Secure; SameSite=Lax/i);
+  const denied = await fetch(base + "/api/me", { headers: { Origin: "https://other.example" } });
+  assert.equal(denied.status, 403);
+  const { data: { ticket } } = await api("socket-ticket", hostCookie, {});
+  assert.ok(ticket);
+  await assert.rejects(connect(null, room.code, ticket, "https://other.example"), /websocket error/i);
+  host = await connect(null, room.code, ticket);
+  await assert.rejects(connect(null, room.code, ticket), /Session expired/);
   guest = await connect(guestCookieValue, room.code);
   assert.match((await ack(host, "end-discussion")).error, /Start the discussion/);
   const started = next(host, "settings", (value) => !!value.started);

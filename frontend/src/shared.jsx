@@ -7,6 +7,7 @@ export function notify(message) {
 export async function api(path, data, method) {
   const audio = data instanceof Blob;
   const res = await fetch("/api/" + path, {
+    credentials: "same-origin",
     method: method || (data ? "POST" : "GET"),
     headers: audio
       ? { "Content-Type": data.type, "X-Consent": "groq" }

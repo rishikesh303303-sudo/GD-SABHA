@@ -43,3 +43,7 @@ Home → Start practice → Create room → Enter lobby. Copy invite se dusre br
 - Account recovery needs SMTP_URL, SMTP_FROM and an accurate APP_URL. Register a trusted administrator first, verify the numeric user ID on their profile and set ADMIN_USER_ID in .env. Restart and open #admin. Never reserve a predictable future ID for an administrator.
 - For public use configure HTTPS, WebSocket forwarding and a persistent private DB path. Keep keys, .env, raw database files, logs and backups out of source control. Add deployment-specific quota controls, moderation, privacy/consent review, backups and load tests. This single-server version has no distributed room coordination. Finished turns persist and can be recovered by rejoining an available room; disconnecting during a recording saves an incomplete turn and releases the speaker lock.
 - For a clean installation use a new folder. No existing database or personal data is included. Avoid copying the older node_modules, model files or database into this version.
+
+## Deployment
+
+[Render and Vercel setup](DEPLOY.md)

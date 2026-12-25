@@ -40,8 +40,16 @@ export default function Room() {
     log = useRef(),
     now = useClock();
   useEffect(() => {
-    const s = (socket.current = io({ reconnection: false, forceNew: true }));
+    const backend = import.meta.env.VITE_API_URL?.trim();
+    let closed = false;
+    const s = (socket.current = io(backend || location.origin, {
+      autoConnect: false,
+      reconnection: false,
+      forceNew: true,
+      ...(backend ? { transports: ["websocket"] } : {}),
+    }));
     function close() {
+      closed = true;
       av.current?.close();
       s.removeAllListeners();
       s.disconnect();
@@ -117,6 +125,17 @@ export default function Room() {
     });
     s.on("chat", (x) => messages((xs) => [...xs.slice(-99), x]));
     s.on("turn", (x) => append((xs) => [...xs, x]));
+    if (backend) {
+      api("socket-ticket", {}).then(({ ticket }) => {
+        if (closed) return;
+        s.auth = { ticket };
+        s.connect();
+      }).catch((error) => {
+        if (!closed) fail(error.message);
+      });
+    } else {
+      s.connect();
+    }
     return close;
   }, []);
   useEffect(() => {
