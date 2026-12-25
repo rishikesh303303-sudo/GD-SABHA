@@ -1,0 +1,26 @@
+# Dependencies and generated files
+node_modules/
+dist/
+.vite/
+coverage/
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local databases, journals and backups
+*.db*
+*.sqlite*
+*.backup
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+*.swp

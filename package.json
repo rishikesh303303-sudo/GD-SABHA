@@ -1,0 +1,29 @@
+{
+  "name": "gd-sabha-react",
+  "version": "3.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "vite build frontend",
+    "start": "node --env-file-if-exists=.env backend/server.js",
+    "dev": "npm run build && npm start",
+    "test": "node --test tests/*.test.js",
+    "setup": "node setup.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "lucide-react": "^1.96.0",
+    "nodemailer": "^11.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
+    "vite": "^8.4.6",
+    "wink-eng-lite-web-model": "^1.8.1",
+    "wink-nlp": "^2.4.0"
+  }
+}
