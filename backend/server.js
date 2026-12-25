@@ -407,7 +407,7 @@ function processDiscussionReport(code, uid) {
     );
   if (!discussion || request?.status !== "pending") return;
   const turns = all(
-    "SELECT * FROM discussion_turns WHERE room_code=? AND participant_id=? ORDER BY sequence",
+    "SELECT * FROM discussion_turns WHERE room_code=? AND participant_id=? AND COALESCE(corrected_transcript,transcript,'')<>'' ORDER BY sequence",
     code,
     uid,
   );
@@ -542,6 +542,7 @@ const soloAnalysisLimit = require("express-rate-limit").rateLimit({
   },
 });
 const discussionAnalysisLimit = require("express-rate-limit").rateLimit({
+  keyGenerator: (req) => String(req.u.id),
   windowMs: 600000,
   limit: 5,
   message: { error: "Wait before retrying AI analysis." },
@@ -697,7 +698,7 @@ app.post(
         q.u.id,
       ),
       turns = get(
-        "SELECT COUNT(*) AS count FROM discussion_turns WHERE room_code=? AND participant_id=?",
+        "SELECT COUNT(*) AS count FROM discussion_turns WHERE room_code=? AND participant_id=? AND COALESCE(corrected_transcript,transcript,'')<>''",
         q.params.code,
         q.u.id,
       )?.count;
@@ -724,15 +725,8 @@ app.post(
       );
       return r.json({ status: "declined" });
     }
-    if (discussion.status !== "ended") {
-      run(
-        "INSERT INTO discussion_reports(room_code,uid,status,result_id,error,updated) VALUES(?,?,'consented',NULL,NULL,?) ON CONFLICT(room_code,uid) DO UPDATE SET status='consented',result_id=NULL,error=NULL,updated=excluded.updated",
-        q.params.code,
-        q.u.id,
-        Date.now(),
-      );
-      return r.json({ status: "consented" });
-    }
+    if (discussion.status !== "ended")
+      return r.status(409).json({ error: "The host must end the discussion before review." });
     if (!turns)
       return r.status(409).json({ error: "You have no speaking turns to review." });
     if (current?.status === "completed" || current?.status === "processing")
@@ -899,7 +893,7 @@ io.on("connection", (s) => {
         text:
           turn.corrected_transcript ||
           turn.transcript ||
-          "[Transcription pending]",
+          "[Incomplete recording]",
         transcriptionStatus: turn.transcription_status,
         voice: true,
       })),
@@ -934,6 +928,10 @@ io.on("connection", (s) => {
       startedAt: speaker.startedAt,
     });
     cb({ ok: true, speaker });
+  });
+  // A recorder that failed to start must not leave an empty turn behind.
+  s.on("cancel-speaking", () => {
+    if (room) releaseSpeaker(room.code, s.id);
   });
   s.on("stop-speaking", (cb) => {
     if (!room || speakers.get(room.code)?.id !== s.id)
@@ -970,7 +968,7 @@ io.on("connection", (s) => {
     if (room.owner !== u.id)
       return cb({ error: "Only the host can end this discussion." });
     if (speakers.has(room.code))
-      return cb({ error: "The active speaker must stop and review first." });
+      return cb({ error: "The active speaker must stop first." });
     const cfg = opts(room.code);
     if (!cfg.closed && !cfg.started)
       return cb({ error: "Start the discussion before ending it." });
@@ -981,25 +979,6 @@ io.on("connection", (s) => {
         Date.now(),
         room.code,
       );
-      for (const request of all(
-        "SELECT uid FROM discussion_reports WHERE room_code=? AND status='consented'",
-        room.code,
-      )) {
-        const count = get(
-          "SELECT COUNT(*) AS count FROM discussion_turns WHERE room_code=? AND participant_id=?",
-          room.code,
-          request.uid,
-        ).count;
-        run(
-          "UPDATE discussion_reports SET status=?,error=?,updated=? WHERE room_code=? AND uid=? AND status='consented'",
-          count ? "pending" : "no_turns",
-          count ? null : "No speaking turns are available for a report.",
-          Date.now(),
-          room.code,
-          request.uid,
-        );
-        if (count) processDiscussionReport(room.code, request.uid);
-      }
       io.to(room.code).emit("settings", opts(room.code));
       io.to(room.code).emit("discussion:ended");
     }
@@ -1091,7 +1070,7 @@ io.on("connection", (s) => {
         review.uid !== u.id ||
         review.expires < Date.now())
     )
-      return cb?.({ error: "Stop and review your speaking turn first." });
+      return cb?.({ error: "Stop your speaking turn first." });
     let turn;
     if (review) {
       const saved = get(
@@ -1143,7 +1122,7 @@ io.on("connection", (s) => {
   s.on("finish", (ideas, cb) => {
     if (!room || done || typeof cb != "function") return;
     if (speakers.get(room.code)?.id === s.id)
-      return cb({ error: "Stop and review your speaking turn first." });
+      return cb({ error: "Stop your speaking turn first." });
     done = true;
     let result = analyze(room, turns, s.id, String(ideas).slice(0, 1500));
     if (result.n)
@@ -1178,7 +1157,8 @@ io.on("connection", (s) => {
 });
 const turnUploadLimit = require("express-rate-limit").rateLimit({
   windowMs: 60000,
-  limit: 5,
+  keyGenerator: (req) => String(req.u.id),
+  limit: 20,
   message: { error: "Please wait before retrying this recording." },
 });
 app.post(
@@ -1207,6 +1187,8 @@ app.post(
     );
     if (!turn)
       return r.status(404).json({ error: "Speaking turn is unavailable." });
+    if (turn.transcription_status === "processing")
+      return r.status(409).json({ error: "This turn is already being transcribed." });
     if (turn.transcription_status === "completed")
       return r.status(409).json({ error: "This turn was already transcribed." });
     run(
@@ -1241,7 +1223,7 @@ app.post(
         text.slice(0, 50000),
         review.turnId,
       );
-      processDiscussionReport(review.code, q.u.id);
+      reviewTokens.delete(q.query.token);
       const completed = {
         turnId: turn.turn_id,
         sequence: turn.sequence,
@@ -1287,7 +1269,7 @@ app.post("/api/turns/:id/correct", (q, r) => {
   );
   if (!turn) return r.status(404).json({ error: "Speaking turn unavailable." });
   run(
-    "UPDATE discussion_turns SET corrected_transcript=?,processing_status='ready',error=NULL WHERE turn_id=? AND participant_id=?",
+    "UPDATE discussion_turns SET corrected_transcript=?,transcription_status='completed',processing_status='ready',error=NULL WHERE turn_id=? AND participant_id=?",
     text.trim(),
     q.params.id,
     q.u.id,
@@ -1303,7 +1285,7 @@ app.post("/api/turns/:id/correct", (q, r) => {
     time: turn.ended_at,
     startedAt: turn.started_at,
     text: text.trim(),
-    transcriptionStatus: turn.transcription_status,
+    transcriptionStatus: "completed",
     voice: true,
   };
   io.to(turn.room_code).emit("turn", updated);

@@ -1,3 +1,4 @@
+import { useGroupMic } from "./useGroupMic";
 import React, { useState, useEffect, useRef } from "react";
 import { io } from "socket.io-client";
 import {
@@ -22,9 +23,8 @@ export default function Room() {
     [turns, append] = useState([]),
     [devices, update] = useState({}),
     [speaker, setSpeaker] = useState(null),
-    [reviewPending, setReviewPending] = useState(false),
+    [reviewBusy, setReviewBusy] = useState(false),
     [discussionEnded, setDiscussionEnded] = useState(false),
-    [reportConsent, setReportConsent] = useState(false),
     [reportStatus, setReportStatus] = useState("not_requested"),
     [reportError, setReportError] = useState(""),
     [privateReportId, setPrivateReportId] = useState(null),
@@ -34,8 +34,6 @@ export default function Room() {
   const [chat, messages] = useState([]);
   const grid = useRef(),
     socket = useRef(),
-    speakerRef = useRef(null),
-    reportConsentRef = useRef(false),
     av = useRef(),
     log = useRef(),
     now = useClock();
@@ -56,7 +54,7 @@ export default function Room() {
     }
     function lost() {
       close();
-      fail("Connection ended. Rejoin to start a new transcript.");
+      fail("Connection ended. Rejoin to see saved turns.");
     }
     s.on("connect_error", lost);
     s.on("disconnect", lost);
@@ -69,7 +67,6 @@ export default function Room() {
         participants(r.people);
         append(r.turns || []);
         set(r);
-        speakerRef.current = r.speaker || null;
         setSpeaker(r.speaker || null);
         if (r.closed && !r.solo) {
           setDiscussionEnded(true);
@@ -78,14 +75,6 @@ export default function Room() {
               setReportStatus(status.status);
               setPrivateReportId(status.result_id);
               setReportError(status.error || "");
-              const consented = [
-                "consented",
-                "pending",
-                "processing",
-                "completed",
-              ].includes(status.status);
-              reportConsentRef.current = consented;
-              setReportConsent(consented);
             })
             .catch((e) => setReportError(e.message));
         }
@@ -102,29 +91,25 @@ export default function Room() {
     );
     s.on("settings", (v) => set((x) => ({ ...x, ...v })));
     s.on("speaker", (p) => {
-      speakerRef.current = p;
       setSpeaker(p);
       showSpeaker(p);
     });
     s.on("discussion:ended", () => {
       setDiscussionEnded(true);
-      if (reportConsentRef.current) requestPrivateReport();
     });
     s.on("discussion:report", (report) => {
       setReportStatus(report.status);
       setPrivateReportId(report.id || null);
       setReportError(report.error || "");
-      if (["pending", "processing", "completed"].includes(report.status)) {
-        reportConsentRef.current = true;
-        setReportConsent(true);
-      }
       if (report.status === "completed") {
         refresh();
         notify("Your private discussion report is ready.");
       }
     });
     s.on("chat", (x) => messages((xs) => [...xs.slice(-99), x]));
-    s.on("turn", (x) => append((xs) => [...xs, x]));
+    s.on("turn", (x) => append(xs => x.turnId
+      ? [...xs.filter(t => t.turnId !== x.turnId), x].sort((a,b) => a.sequence - b.sequence)
+      : [...xs, x]));
     if (backend) {
       api("socket-ticket", {}).then(({ ticket }) => {
         if (closed) return;
@@ -160,6 +145,7 @@ export default function Room() {
     : 0;
   const live = room?.started && room.started <= now && left > 0 && !room.closed;
   const over = room?.closed || (!!room?.started && left <= 0);
+  const mic = useGroupMic(socket, av, room, id, over);
   useEffect(() => {
     if (over && !speaker) av.current?.close();
   }, [over, speaker]);
@@ -183,26 +169,21 @@ export default function Room() {
     });
   }
   async function requestPrivateReport() {
-    await updateReportConsent(true);
-  }
-  async function updateReportConsent(consent) {
+    setReviewBusy(true);
     setReportError("");
     try {
-      const report = await api("discussions/" + id + "/report", {
-        consent,
-      });
+      const report = await api("discussions/" + id + "/report", { consent: true });
       setReportStatus(report.status);
       setPrivateReportId(report.id || null);
-      reportConsentRef.current = consent;
-      setReportConsent(consent);
-      if (report.id) refresh();
+      if (report.id) await refresh();
     } catch (e) {
       setReportError(e.message);
-      if (!consent) {
-        reportConsentRef.current = true;
-        setReportConsent(true);
-      }
+    } finally {
+      setReviewBusy(false);
     }
+  }
+  function listen() {
+    av.current?.enableAudio().catch(() => notify("Use Enable live audio to hear speakers."));
   }
   async function toggle(k, screen) {
     if (screen && devices.video)
@@ -214,61 +195,15 @@ export default function Room() {
       notify("Check device permissions and HTTPS.");
     }
   }
-  async function startSpeaking() {
-    if (!s) return;
-    s.timeout(6000).emit("start-speaking", async (err, result) => {
-      if (err || result?.error) {
-        notify(result?.error || "Could not reach the room. Try again.");
-        return;
-      }
-      try {
-        await av.current.enableAudio();
-        if (speakerRef.current?.id !== s.id) return;
-        const active = await av.current.toggle("audio");
-        if (speakerRef.current?.id !== s.id && active)
-          await av.current.toggle("audio");
-        else update((x) => ({ ...x, audio: active }));
-      } catch {
-        s.emit("stop-speaking");
-        notify("Microphone unavailable. Check permissions and HTTPS.");
-      }
-    });
-  }
-  async function stopSpeaking() {
-    if (!s || speakerRef.current?.id !== s.id) return;
-    return new Promise((resolve) => {
-      s.timeout(6000).emit("stop-speaking", (err, result) => {
-        if (err || result?.error) {
-          notify(result?.error || "Could not release the microphone. Try again.");
-          return resolve(null);
-        }
-        if (devices.audio)
-          av.current
-            .toggle("audio")
-            .then(() => update((x) => ({ ...x, audio: false })))
-            .catch((e) => notify(e.message));
-        resolve(result);
-      });
-    });
-  }
-  async function end() {
-    if (speaker) return notify("Stop and review the active speaking turn first.");
-    if (
-      !turns.some((t) => t.id === s.id) &&
-      !confirm("No sent turns to score. Leave without a report?")
-    )
-      return;
+  function end() {
+    if (speaker || mic.phase) return notify("Wait for the current speaker to stop.");
     finish(true);
-    if (room.host && !room.solo) {
-      s.timeout(6000).emit("end-discussion", (err, result) => {
-        if (err || result?.error) {
-          finish(false);
-          return notify(
-            result?.error || "Could not end the discussion. Check connection.",
-          );
-        }
+    if (room.host && !room.solo && !discussionEnded) {
+      s.timeout(8000).emit("end-discussion", (err, result) => {
+        finish(false);
+        if (err || result?.error)
+          return notify(result?.error || "Could not end the discussion. Check connection.");
         setDiscussionEnded(true);
-        s.timeout(12000).emit("finish", notes, onFinished);
       });
       return;
     }
@@ -341,8 +276,7 @@ export default function Room() {
             <small>
               The camera may be shared in the lobby. In the discussion, only
               the active speaker&apos;s microphone audio is shared. Only turns
-              sent during discussion appear in your report. Your last 40 turns
-              and private notes are stored.
+              sent during discussion appear in your report. Request your combined review after the discussion.
             </small>
           )}
         </>
@@ -352,69 +286,35 @@ export default function Room() {
         <>
           {!room.solo && room.started && (
             <section className="panel stack">
-              <label className="row">
-                <input
-                  type="checkbox"
-                  checked={reportConsent}
-                  disabled={["pending", "processing", "completed"].includes(
-                    reportStatus,
-                  )}
-                  onChange={(event) => {
-                    const consent = event.target.checked;
-                    reportConsentRef.current = consent;
-                    setReportConsent(consent);
-                    if (consent)
-                      discussionEnded
-                        ? requestPrivateReport()
-                        : updateReportConsent(true);
-                    else if (reportStatus === "consented")
-                      updateReportConsent(false);
-                  }}
-                />
-                <small>
-                  I consent to send my own speaking turns to Gemini for a
-                  private discussion report. Other participants cannot see it.
-                </small>
-              </label>
-              {["pending", "processing"].includes(reportStatus) && (
-                <small>
-                  {reportStatus === "pending"
-                    ? "Waiting for your speaking turns to finish transcription."
-                    : "Preparing your private report…"}
-                </small>
+              {mic.error && <small role="alert" className="error">{mic.error}</small>}
+              {mic.jobs.map(job => job.error ? (
+                <form className="stack" key={job.id} onSubmit={e => {
+                  e.preventDefault();
+                  const text = e.currentTarget.elements.words.value.trim();
+                  if (text) mic.save(job, text);
+                }}>
+                  <small role="alert">Turn {job.sequence} could not be saved. {job.error}</small>
+                  {!!job.blob.size && <button type="button" onClick={() => mic.save(job)}>Retry transcription</button>}
+                  <textarea name="words" required maxLength={50000} placeholder="Or type the missing words" />
+                  <button>Save missing words</button>
+                </form>
+              ) : <small key={job.id} role="status">Saving turn {job.sequence} in the background...</small>)}
+              {!discussionEnded ? (
+                <small>{room.host ? "End the discussion to unlock Start All Review." : "Start All Review will be available after the host ends the discussion."}</small>
+              ) : reportStatus === "completed" && privateReportId ? (
+                <a className="primary" href={"#report/" + privateReportId}>Open your private AI report</a>
+              ) : ["pending", "processing"].includes(reportStatus) ? (
+                <small role="status">Preparing one report for all your turns...</small>
+              ) : (
+                <>
+                  <small>Start All Review sends all your saved turns to Gemini together for one private report. Other speakers' turns stay out of your report.</small>
+                  <button className="primary" disabled={reviewBusy || !!mic.jobs.length || !!mic.phase || !me.ai} onClick={requestPrivateReport}>
+                    <Sparkles /> Start All Review
+                  </button>
+                  {!me.ai && <small>Gemini is not configured on the server.</small>}
+                </>
               )}
-              {reportStatus === "consented" && (
-                <small>
-                  Consent saved. Your report will start when the host ends the
-                  discussion.
-                </small>
-              )}
-              {reportStatus === "no_turns" && (
-                <small>You have no speaking turns to include in a report.</small>
-              )}
-              {reportStatus === "completed" && privateReportId && (
-                <a
-                  className="primary"
-                  href={"#report/" + privateReportId}
-                >
-                  Open your private AI report
-                </a>
-              )}
-              {reportStatus === "failed" && (
-                <button
-                  className="secondary"
-                  disabled={!reportConsent}
-                  onClick={requestPrivateReport}
-                >
-                  <Sparkles />
-                  Retry private AI report
-                </button>
-              )}
-              {reportError && (
-                <small className="error" role="alert">
-                  {reportError}
-                </small>
-              )}
+              {reportError && <small role="alert" className="error">{reportError}</small>}
             </section>
           )}
           {!over && (
@@ -487,8 +387,7 @@ export default function Room() {
               {!room.solo && (
                 <>
                   <small>
-                    Live speaking audio is relayed through the room server.
-                    Enable live audio once and use headphones.
+                    By pressing Start Speaking you agree to share live audio with the room and send this turn to Groq for transcription. Stop saves the transcript for the room without AI feedback.
                   </small>
                   <div className="speaker-roster">
                     {people.map((p) => {
@@ -524,18 +423,19 @@ export default function Room() {
                               {p.reaction ? " · " + p.reaction : ""}
                             </span>
                           </div>
-                          <button
-                            className={mine && !speaker ? "primary" : "secondary"}
-                            disabled={
-                              !live ||
-                              !mine ||
-                              !!speaker ||
-                              (mine && reviewPending)
-                            }
-                            onClick={startSpeaking}
-                          >
-                            {isSpeaker ? "Speaking" : "Start Speaking"}
-                          </button>
+                          {mine && (
+                            <>
+                              <button
+                                className={isSpeaker ? "danger primary" : "primary"}
+                                disabled={mic.phase !== "recording" && (!live || !!speaker || !!mic.phase)}
+                                onClick={mic.phase === "recording" ? mic.stop : mic.start}
+                              >
+                                {mic.phase === "recording" ? "Stop" : mic.phase === "opening" ? "Opening mic..." : mic.phase === "stopping" ? "Stopping..." : "Start Speaking"}
+                              </button>
+                              {mic.quiet && <small role="status">No voice detected yet. Check mute and your selected microphone.</small>}
+                              {mic.phase === "recording" && <meter aria-label="Microphone input" max="100" value={mic.level} />}
+                            </>
+                          )}
                           {room.host && !mine && (
                             <button onClick={() => host("remove", p.id)}>
                               Remove
@@ -550,15 +450,16 @@ export default function Room() {
               <div className="row controls">
                 {!room.started &&
                   (room.host ? (
-                    <button className="primary" onClick={() => host("start")}>
+                    <button className="primary" onClick={() => { listen(); host("start"); }}>
                       Start discussion
                     </button>
                   ) : (
                     <button
                       className="secondary"
-                      onClick={() =>
-                        s.emit("status", { ...self, ready: !self?.ready })
-                      }
+                      onClick={() => {
+                        listen();
+                        s.emit("status", { ...self, ready: !self?.ready });
+                      }}
                     >
                       {self?.ready ? "Ready ✓" : "Mark ready"}
                     </button>
@@ -605,10 +506,8 @@ export default function Room() {
                     : "Send discussion to Gemini for next question"}
                 </button>
               )}
-              <Speech
+              {room.solo && <Speech
                 lang={room.lang}
-                topic={room.topic}
-                roomCode={id}
                 send={(d) =>
                   new Promise((resolve, reject) => {
                     s.timeout(6000).emit("say", d, (err, result) => {
@@ -622,13 +521,7 @@ export default function Room() {
                     });
                   })
                 }
-                speakerMode={!room.solo}
-                recording={speaker?.id === s?.id && !!devices.audio}
-                active={speaker?.id === s?.id}
-                stream={av.current?.recordingStream}
-                onStop={stopSpeaking}
-                onReviewStateChange={setReviewPending}
-              />
+              />}
             </article>
             <article className="panel stack">
               {!room.solo && !over && (
@@ -670,25 +563,22 @@ export default function Room() {
                 maxLength={1500}
                 placeholder="My key points…"
               />
-              <button
-                className="primary"
-                disabled={ending || !!speaker || !room.started}
-                onClick={end}
-              >
-                {ending
-                  ? "Saving…"
-                  : room.host && !room.solo
-                    ? "End for all & review"
-                    : "Finish & review"}
-              </button>
+              {(room.solo || (room.host && !discussionEnded)) && (
+                <button className="primary" disabled={ending || !!speaker || !!mic.phase || !room.started} onClick={end}>
+                  {ending ? "Saving..." : room.solo ? "Finish & review" : "End discussion for everyone"}
+                </button>
+              )}
+              {!room.solo && discussionEnded && (
+                <button className="secondary" disabled={ending || !!mic.jobs.length} onClick={end}>Save notes & get local score</button>
+              )}
               <a
                 href="#rooms"
                 onClick={(e) => {
-                  if (!confirm("Leave without saving feedback?"))
+                  if (!confirm("Leave the room? Unfinished uploads and unsaved notes may be lost."))
                     e.preventDefault();
                 }}
               >
-                Leave without saving
+                Leave room
               </a>
             </article>
           </section>

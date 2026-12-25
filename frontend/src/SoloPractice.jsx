@@ -1,3 +1,4 @@
+import { microphone, micError, audioRecorder } from "./microphone.mjs";
 import React, { useEffect, useRef, useState } from "react";
 import { AudioLines, Mic, Square, X, Sparkles, RotateCcw } from "lucide-react";
 import { api, useApp, go, notify, Select } from "./shared";
@@ -142,7 +143,7 @@ export default function SoloPractice() {
     setSavedTranscript("");
     durationRef.current = 0;
     try {
-      const input = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const input = await microphone();
       stream.current = input;
       const context = new AudioContext(),
         source = context.createMediaStreamSource(input),
@@ -158,9 +159,7 @@ export default function SoloPractice() {
           finishSegment = resolve;
         });
         const partList = (chunks.current = []),
-          rec = (recorder.current = new MediaRecorder(input, {
-            audioBitsPerSecond: 32000,
-          }));
+          rec = (recorder.current = audioRecorder(input));
         rec.ondataavailable = (event) => {
           if (event.data.size) partList.push(event.data);
         };
@@ -210,11 +209,11 @@ export default function SoloPractice() {
           notify("Browser speech transcription could not start.");
         }
       }
-    } catch {
-      stream.current?.getTracks().forEach((track) => track.stop());
-      stream.current = null;
+    } catch (e) {
+      releaseMicrophone();
+      setRecording(false);
       setPhase("");
-      notify("Microphone unavailable. Check permissions and HTTPS.");
+      setFailure(micError(e));
     }
   }
 

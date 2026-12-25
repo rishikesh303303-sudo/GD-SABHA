@@ -1,3 +1,4 @@
+import { roomPackets } from "./microphone.mjs";
 export function media(socket, room, container, ended) {
   const peers = {},
     stream = new MediaStream(),
@@ -84,6 +85,7 @@ export function media(socket, room, container, ended) {
     }
   });
   let audioCtx,
+    liveInput,
     micSource,
     micProcessor,
     micGain,
@@ -153,10 +155,11 @@ export function media(socket, room, container, ended) {
     .filter((x) => x.id !== socket.id)
     .forEach((x) => connect(x, true));
   async function enableAudio() {
-    if (!audioCtx) audioCtx = new AudioContext({ sampleRate: 16000 });
+    if (!audioCtx) audioCtx = new AudioContext();
     await audioCtx.resume();
   }
   function stopAudioSender() {
+    if (micProcessor) micProcessor.onaudioprocess = null;
     micProcessor?.disconnect();
     micSource?.disconnect();
     micGain?.disconnect();
@@ -164,22 +167,25 @@ export function media(socket, room, container, ended) {
     micProcessor = null;
     micGain = null;
   }
-  function startAudioSender() {
+  function startAudioSender(input = stream, onLevel) {
     stopAudioSender();
-    if (!audioCtx || !stream.getAudioTracks().length) return;
+    if (!audioCtx || !input.getAudioTracks().length) return;
     micSource = audioCtx.createMediaStreamSource(
-      new MediaStream(stream.getAudioTracks()),
+      new MediaStream(input.getAudioTracks()),
     );
     micProcessor = audioCtx.createScriptProcessor(2048, 1, 1);
     micGain = audioCtx.createGain();
     micGain.gain.value = 0;
+    const relaySamples = roomPackets(audioCtx.sampleRate, buffer => sock.volatile.emit("pcm", buffer));
     micProcessor.onaudioprocess = (e) => {
       if (audioCtx.state !== "running") return;
       const samples = e.inputBuffer.getChannelData(0);
       let energy = 0;
       for (let i = 0; i < samples.length; i++) energy += samples[i] ** 2;
-      local.classList.toggle("speaking", Math.sqrt(energy / samples.length) > 0.035);
-      sock?.volatile.emit("pcm", samples.slice().buffer);
+      const rms = Math.sqrt(energy / samples.length);
+      onLevel?.(Math.min(100, Math.round(rms * 800)));
+      local.classList.toggle("speaking", rms > 0.008);
+      relaySamples(samples);
     };
     micSource.connect(micProcessor);
     micProcessor.connect(micGain);
@@ -233,13 +239,24 @@ export function media(socket, room, container, ended) {
   return {
     toggle,
     enableAudio,
+    attachMic(input, onLevel) {
+      liveInput = input;
+      startAudioSender(input, onLevel);
+    },
+    detachMic() {
+      liveInput = null;
+      stopAudioSender();
+      local.classList.remove("speaking");
+    },
     recordingStream: stream,
     relay: (on) => {
       relayMode = on;
       return relay();
     },
     close() {
+      if (disposed) return;
       disposed = true;
+      liveInput?.getTracks().forEach(track => track.stop());
       stopRelay();
       stopAudioSender();
       stream.getTracks().forEach((t) => t.stop());

@@ -306,9 +306,9 @@ export function Report() {
           grammar patterns. Check the transcript before practicing.
         </small>
         {r.lines.map((x, i) => (
-          <details key={i} open={i === 0}>
+          <details key={i} open={!!r.discussionCode || i === 0}>
             <summary>
-              {x.voice ? "Spoken" : "Typed"} · {x.text.slice(0, 80)}
+              {r.discussionCode ? "Turn " + (i + 1) : x.voice ? "Spoken" : "Typed"} · {x.text.slice(0, 80)}
             </summary>
             <div className="stack">
               <div className="choices">

@@ -10,7 +10,7 @@ test("room speaker lock serializes requests and authorizes only the active speak
   await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port;
   await new Promise((resolve) => probe.close(resolve));
-  const child = spawn(process.execPath, ["backend/server.js"], {
+  const child = spawn(process.execPath, ["tests/room-server.cjs"], {
     env: {
       ...process.env,
       DB: ":memory:",
@@ -128,6 +128,10 @@ test("room speaker lock serializes requests and authorizes only the active speak
   await started;
   await new Promise((resolve) => setTimeout(resolve, 20));
 
+  assert.equal((await ack(host, "start-speaking")).ok, true);
+  const cancelled = next(guest, "speaker", value => value === null);
+  host.emit("cancel-speaking");
+  await cancelled;
   const requests = await Promise.all([
     ack(host, "start-speaking"),
     ack(guest, "start-speaking"),
@@ -201,6 +205,23 @@ test("room speaker lock serializes requests and authorizes only the active speak
     }),
     { ok: true },
   );
+  // Simulate two audio uploads finishing out of order after the lock is released.
+  const uploads = [];
+  for (const words of ["First recording", "Second recording"]) {
+    assert.equal((await ack(host, "start-speaking")).ok, true);
+    const turn = await ack(host, "stop-speaking");
+    uploads.push(async () => {
+      const res = await fetch(base + "/api/turns/transcribe?room=" + room.code + "&token=" + turn.token, {
+        method: "POST",
+        headers: { cookie: hostCookie, Origin: origin, "Content-Type": "audio/webm", "X-Consent": "groq" },
+        body: words,
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).text, words);
+    });
+  }
+  await uploads[1]();
+  await uploads[0]();
   const consentPath = "discussions/" + room.code + "/report";
   const consentSaved = await fetch(
     `http://127.0.0.1:${port}/api/${consentPath}`,
@@ -213,32 +234,7 @@ test("room speaker lock serializes requests and authorizes only the active speak
       body: JSON.stringify({ consent: true }),
     },
   );
-  assert.equal(consentSaved.status, 200);
-  assert.equal((await consentSaved.json()).status, "consented");
-  const consentRevoked = await fetch(
-    `http://127.0.0.1:${port}/api/${consentPath}`,
-    {
-      method: "POST",
-      headers: {
-        cookie: hostCookie,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ consent: false }),
-    },
-  );
-  assert.equal((await consentRevoked.json()).status, "declined");
-  const consentRestored = await fetch(
-    `http://127.0.0.1:${port}/api/${consentPath}`,
-    {
-      method: "POST",
-      headers: {
-        cookie: hostCookie,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ consent: true }),
-    },
-  );
-  assert.equal((await consentRestored.json()).status, "consented");
+  assert.equal(consentSaved.status, 409);
   let privateEventLeaked = false;
   const onOtherReport = () => (privateEventLeaked = true);
   guest.on("discussion:report", onOtherReport);
@@ -252,6 +248,8 @@ test("room speaker lock serializes requests and authorizes only the active speak
   const endedNotice = next(guest, "discussion:ended");
   assert.deepEqual(await ack(host, "end-discussion"), { ok: true });
   await endedNotice;
+  assert.equal((await api(consentPath, hostCookie)).data.status, "not_requested");
+  assert.equal((await api(consentPath, hostCookie, { consent: true })).data.status, "pending");
   await reportFailedNotice;
   await new Promise((resolve) => setTimeout(resolve, 50));
   guest.off("discussion:report", onOtherReport);
@@ -288,6 +286,15 @@ test("room speaker lock serializes requests and authorizes only the active speak
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(privateReport.status, "failed");
+  const ready = next(host, "discussion:report", report => report.status === "completed");
+  await api(consentPath, hostCookie, { consent: true });
+  const [notice] = await ready;
+  const saved = (await api("me", hostCookie)).data.history.find(r => r.id === notice.id);
+  assert.deepEqual(saved.lines.slice(-3).map(line => line.text), [
+    "My private report test turn.", "First recording", "Second recording",
+  ]);
+  assert.equal(saved.evaluation.summary, saved.lines.map(line => line.text).join("|"));
+  assert.equal((await api(consentPath, hostCookie, { consent: true })).data.id, notice.id);
   host.disconnect();
   guest.disconnect();
   host = await connect(hostCookie, room.code);
